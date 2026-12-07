@@ -7,6 +7,25 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
+### 新增
+
+- **Rex 终端后端** —— CLI Agent 视图的终端可以运行在本机已安装的 Rex 里：每个 DSH 工作区对应一个 Rex 会话（按规范化后的工作区路径匹配根终端目录，没有就新建），每个 Agent 一个独立窗口（`DSH · Agent · 短哈希`）。常驻的 `rex do`（Lua）桥接进程把 Rex 的屏幕快照转成增量补丁喂给 xterm，输入和尺寸调整走 Rex API。插件重载或 DSH 退出只结束桥接进程，Agent 在 Rex 里继续运行；重新打开时按标签找回窗口并带回历史画面。不嵌入 Rex UI，也不代为启动 Rex server。已在 macOS 上通过 rex 1.0.1（api revision 31）验证。
+- **herdr 终端后端** —— 复用正在运行的 herdr **default** server（未运行时由插件启动 headless server 并保留），按规范化后的工作区路径匹配或创建 workspace，每个 Agent 一个独立的 `DSH · Agent · 短哈希` tab；关闭只回收自己的 pane，插件重载后仍可按稳定标签找回并关闭。已在 macOS 上通过 herdr 0.9.5（protocol 22）验证。
+- **终端后端选择** —— 默认按 Rex → herdr → 内置 PTY 的顺序尝试，不可用就回落。可在设置页「CLI Agent 视图 → 终端后端」固定为某一个（对之后新开的终端生效，无需重启），或用配置项 `terminalBackend` / 环境变量 `ZN_AGENT_TERMINAL_BACKEND`（`auto` / `rex` / `herdr` / `pty`，仅在设置页为「自动」时生效）；`ZN_AGENT_REX_BIN`、`ZN_AGENT_HERDR_BIN` 可指定可执行文件。终端右上角徽标显示当前后端，悬停可查看会话信息或回落原因。
+- **终端链接、选择与复制** —— OSC 8 超链接和纯文本 `http(s)` 地址可悬停查看、单击打开（非 http/https 链接会被拦截并提示）；「拖拽选择」默认开启，即使 TUI 接管了鼠标也能拖拽选中，没有选区时单击仍传给程序；⌘C / Ctrl+Shift+C 复制（无选区时不拦截，Ctrl+C 仍是中断）、Ctrl+Shift+V 粘贴、⌘A 全选；右键菜单提供复制 / 全选 / 粘贴。
+
+### 变更
+
+- 两个外部后端目前都不支持 Windows，不可用时自动使用内置 PTY；裸命令 `rex` / `herdr` 会尽量通过宿主登录 shell 的环境解析，从 GUI 启动的 DSH 也能找到它们。
+- 中英文 README 补充 Rex / herdr 前置依赖、后端选择、环境变量和终端交互说明。
+
+### 修复
+
+- Agent 退出后，CLI Agent 视图不再保留一份看似仍可输入的旧终端，改为显示「会话已结束」和「重启」按钮。
+- Rex 后端下 Agent 退出后，对应窗口在带回最终画面与退出码后自动关闭，不再一直留在 Rex 里。
+- 打开右键菜单后，光标附近的文字现在可以正常选中（xterm 在右键后把隐藏的输入层留在原处，会吞掉后续的按下事件）。
 ## [0.3.0] - 2026-11-19
 
 ### 新增

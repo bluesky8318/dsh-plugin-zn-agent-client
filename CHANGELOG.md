@@ -7,6 +7,25 @@ English | [中文](CHANGELOG.zh.md)
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- **Rex terminal backend** — CLI Agent view terminals can run in a locally installed Rex: one Rex session per DSH workspace (matched by the canonical workspace path against the root terminal’s cwd, created when missing) and one window per Agent (`DSH · Agent · short-hash`). A long-running `rex do` (Lua) bridge turns Rex screen snapshots into incremental xterm patches; input and resizing go through the Rex API. A plugin reload or DSH exit only ends the bridge, the Agent keeps running in Rex, and reopening finds the window by its label and restores the history. The Rex UI is not embedded and the plugin never starts the Rex server. Validated on macOS with rex 1.0.1 (api revision 31).
+- **herdr terminal backend** — reuses the running herdr **default** server (starting a headless one when needed and keeping it), matches or creates a workspace by canonical workspace path, and gives each Agent its own `DSH · Agent · short-hash` tab; closing removes only the plugin’s own pane, also right after a plugin reload. Validated on macOS with herdr 0.9.5 (protocol 22).
+- **Terminal backend selection** — Rex → herdr → built-in PTY by default, with automatic fallback. Pin one on the settings page (CLI Agent view → Terminal backend; applies to terminals opened afterwards, no restart) or through `terminalBackend` / `ZN_AGENT_TERMINAL_BACKEND` (`auto` / `rex` / `herdr` / `pty`, only while the setting is Auto); `ZN_AGENT_REX_BIN` and `ZN_AGENT_HERDR_BIN` override the executables. A badge in the terminal’s upper-right corner shows the backend in use; hover it for session details or the fallback reason.
+- **Terminal links, selection and copy/paste** — OSC 8 hyperlinks and plain-text `http(s)` addresses can be hovered and clicked (other schemes are blocked with a notice); **Drag to select** is on by default, so dragging selects even inside TUIs that capture the mouse, while a click that selects nothing still reaches the program; ⌘C / Ctrl+Shift+C copy (without a selection the key is passed through, so Ctrl+C still interrupts), Ctrl+Shift+V pastes, ⌘A selects all; a right-click menu offers copy / select all / paste.
+
+### Changed
+
+- Neither external backend supports Windows yet; both fall back to the built-in PTY when unavailable. Bare `rex` / `herdr` commands are resolved through the host’s login-shell environment where possible, so a GUI-launched DSH finds them.
+- Both READMEs now cover the Rex / herdr prerequisites, backend selection, environment variables and terminal interaction.
+
+### Fixed
+
+- After an Agent exits, the CLI Agent view no longer keeps a stale terminal that still looks interactive; it shows **Session ended** with a **Restart** button.
+- With the Rex backend, an Agent’s window now closes by itself once its final screen and exit code have been brought back to DSH, instead of staying open in Rex.
+- Text near the cursor can be selected again after opening the context menu (xterm had left its hidden input layer there, swallowing later mouse presses).
 ## [0.3.0] - 2026-11-19
 
 ### Added

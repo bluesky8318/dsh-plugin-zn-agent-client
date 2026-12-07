@@ -6,9 +6,9 @@ DeepSeek Harness（`dsh`）插件，提供三种能力：
 
 1. **ACP 客户端** —— 在 DSH 会话内通过 [Agent Client Protocol](https://agentclientprotocol.com) 调用本机 CLI Agent（Claude Code、Qoder CLI、Kimi、Codex、Gemini CLI 等）：提供工具、`/znacp` 斜杠命令和子代理提供方。
 2. **工作区看板** —— 浏览当前工作区的 DSH 与 CLI 会话、预览对话，查看或编辑工作区的 `AGENTS.md`。
-3. **CLI Agent 视图** —— 在内嵌终端运行交互式 TUI，管理独立会话（新建 / 历史 / 还原），打开外部终端，并把 DSH 对话交接给新的 CLI 会话。
+3. **CLI Agent 视图** —— 在内嵌终端运行交互式 TUI（可点链接、拖拽选择、复制粘贴），管理独立会话（新建 / 历史 / 还原），打开外部终端，把 DSH 对话交接给新的 CLI 会话；终端还可以交给本机已安装的 Rex 或 herdr 运行。
 
-当前版本：**0.3.0**。要求 DSH **>=0.2.2-rc.3**、Node.js **^22.19.0 或 >=24.0.0**；各 CLI Agent 需在本机单独安装并完成认证。
+当前版本：**0.4.0**。要求 DSH **>=0.2.2-rc.3**、Node.js **^22.19.0 或 >=24.0.0**；各 CLI Agent 需在本机单独安装并完成认证。
 
 ACP 连接层移植自 [obsidian-agent-client](https://github.com/rait-09/obsidian-agent-client)，保留其关键行为：detached 进程组 spawn、NDJSON 传输、initialize 握手、带滚动 stderr 缓冲的静默失败检测、替换安全的进程退出守卫。
 
@@ -159,9 +159,24 @@ LLM 摘要可选，默认关闭。在 **CLI Agent 视图** 分区配置：
 
 ### CLI Agent 视图
 
-在会话区打开视图 tab，从下拉里选 agent（状态点实时：绿 = 运行中）。切换 agent 不会关掉已开的会话；`＋新会话` 开新的；历史弹层可以把过去的会话还原到它自己的工作区。终端默认优先运行在 Rex 窗口中（其次 herdr pane），都不可用时使用真实 PTY；想固定用某一个，在设置页「CLI Agent 视图 → 终端后端」里选。三者都支持完整 TUI 交互、尺寸自适应、WebGL 渲染、OSC 8 链接点击以及文本选择和复制。外部终端按钮可在 Terminal/iTerm2/Ghostty 里打开同一个 agent。
+在会话区打开视图 tab，从下拉里选 agent（状态点实时：绿 = 运行中）。切换 agent 不会关掉已开的会话；`＋新会话` 开新的；历史弹层可以把过去的会话还原到它自己的工作区。终端默认优先运行在 Rex 窗口中（其次 herdr pane），都不可用时使用真实 PTY；想固定用某一个，在设置页「CLI Agent 视图 → 终端后端」里选。三种后端下的终端交互一致：完整 TUI 交互、尺寸自适应、WebGL 渲染；链接、选择与复制的用法见下文。外部终端按钮可在 Terminal/iTerm2/Ghostty 里打开同一个 agent。
 
 **按会话隔离。** 终端实例按「DSH 会话 × agent」为键：会话 A 和会话 B 各自驱动独立 CLI，切回 A 即恢复 A 的活终端（Rex 窗口、herdr pane 或 PTY 在宿主侧保活）。
+
+#### 终端里的链接、选择与复制
+
+三种终端后端（Rex、herdr、内置 PTY）的交互方式相同：
+
+| 操作 | 怎么做 |
+|---|---|
+| 打开链接 | 悬停显示完整地址，单击即打开。支持 OSC 8 超链接和纯文本的 `http(s)://` 地址；其它协议会被拦截并在视图里提示 |
+| 选中文字 | 直接拖拽。会话栏的「拖拽选择」开关默认开启，即使 TUI（claude、codex、lazygit 等）接管了鼠标也能选；关掉后按住 ⌥（macOS）或 Shift 拖拽。没有选区时单击仍会传给 TUI，它的按钮和菜单照常可点 |
+| 复制 | ⌘C（macOS）或 Ctrl+Shift+C。没有选区时按键照常发给程序，Ctrl+C 仍然是中断 |
+| 粘贴 | ⌘V / Ctrl+V，或 Ctrl+Shift+V（直接读取剪贴板） |
+| 全选 | ⌘A（macOS），或右键菜单里的「全选」 |
+| 右键菜单 | 复制 / 全选 / 粘贴；点击别处或按 Esc 关闭 |
+
+复制成功、复制或粘贴失败、链接被拦截时，视图里会给出一条提示。
 
 ### 工作区看板
 

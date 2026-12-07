@@ -6,9 +6,9 @@ DeepSeek Harness (`dsh`) plugin with three capabilities:
 
 1. **ACP client** — call local CLI agents (Claude Code, Qoder CLI, Kimi, Codex, Gemini CLI, …) over the [Agent Client Protocol](https://agentclientprotocol.com) from inside a DSH session: tools, a `/znacp` slash command, and a subagent provider.
 2. **Workspace board** — browse DSH and CLI sessions in the current workspace, preview conversations, and view or edit the workspace's `AGENTS.md`.
-3. **CLI Agent views** — run interactive TUIs in an embedded terminal, manage isolated sessions (new / history / resume), open an external terminal, and hand off a DSH conversation to a new CLI session.
+3. **CLI Agent views** — run interactive TUIs in an embedded terminal with clickable links, drag-to-select and copy/paste, manage isolated sessions (new / history / resume), open an external terminal, hand off a DSH conversation to a new CLI session, and optionally run the terminal in a locally installed Rex or herdr.
 
-Current release: **0.3.0**. Requires DSH **>=0.2.2-rc.3** and Node.js **^22.19.0 or >=24.0.0**; local CLI agents must be installed and authenticated separately.
+Current release: **0.4.0**. Requires DSH **>=0.2.2-rc.3** and Node.js **^22.19.0 or >=24.0.0**; local CLI agents must be installed and authenticated separately.
 
 The ACP connection layer is ported from [obsidian-agent-client](https://github.com/rait-09/obsidian-agent-client) and keeps its hard-won behaviours: detached process-group spawn, NDJSON transport, initialize handshake, silent-failure detection with a rolling stderr buffer, and a replacement-safe process exit guard.
 
@@ -159,9 +159,24 @@ Never put real API keys in README examples, `cordis.patch.yml`, tracked `env` co
 
 ### CLI Agent view
 
-Open the view tab in the conversation area and pick an agent from the dropdown (live status dot: green = running). Sessions you started stay alive when you switch agents; `＋新会话` starts fresh; the history popover restores a past session in its own worktree. By default the terminal runs in a Rex window when available (or a herdr pane), and otherwise in a real PTY; to pin one of them, pick it under **CLI Agent view → Terminal backend** in the settings page. All three provide full TUI interaction, resize-aware WebGL rendering, clickable OSC 8 links, and native selection/copy behavior. The external-terminal button opens the same agent in Terminal/iTerm2/Ghostty.
+Open the view tab in the conversation area and pick an agent from the dropdown (live status dot: green = running). Sessions you started stay alive when you switch agents; `＋新会话` starts fresh; the history popover restores a past session in its own worktree. By default the terminal runs in a Rex window when available (or a herdr pane), and otherwise in a real PTY; to pin one of them, pick it under **CLI Agent view → Terminal backend** in the settings page. All three behave the same in use: full TUI interaction, resize-aware WebGL rendering, and the same link, selection and copy/paste behaviour (see below). The external-terminal button opens the same agent in Terminal/iTerm2/Ghostty.
 
 **Per-session isolation.** Terminal instances are keyed `DSH session × agent`: session A and session B each drive their own CLI, and switching back to A restores A's live terminal (the Rex window, herdr pane or PTY stays alive host-side).
+
+#### Links, selection and copy/paste in the terminal
+
+All three backends (Rex, herdr, built-in PTY) behave the same way:
+
+| Action | How |
+|---|---|
+| Open a link | Hover to see the full address, click to open. Both OSC 8 hyperlinks and plain-text `http(s)://` addresses work; other schemes are blocked and reported in the view |
+| Select text | Just drag. The **Drag to select** toggle in the session bar is on by default, so dragging selects even when the TUI (claude, codex, lazygit, …) captures the mouse; turn it off and hold ⌥ (macOS) or Shift while dragging. A click that selects nothing still reaches the TUI, so its buttons and menus keep working |
+| Copy | ⌘C (macOS) or Ctrl+Shift+C. With nothing selected the key goes to the program, so Ctrl+C still interrupts |
+| Paste | ⌘V / Ctrl+V, or Ctrl+Shift+V (reads the clipboard directly) |
+| Select all | ⌘A (macOS), or **Select all** in the context menu |
+| Context menu | Copy / Select all / Paste; closes on an outside click or Esc |
+
+A short notice appears in the view when copying succeeds, copying or pasting fails, or a link is blocked.
 
 ### Workspace board
 
