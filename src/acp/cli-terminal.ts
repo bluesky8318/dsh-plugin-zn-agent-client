@@ -1,6 +1,8 @@
 /**
- * CLI Agent 终端宿主：用官方 subprocess.spawnTerminal 起真正的 PTY，
- * 自持输出缓冲 + SSE 广播，客户端直接用 xterm 渲染原始字节。
+ * CLI Agent 终端宿主：默认优先复用本机终端复用器的 pane/block（rex、herdr，
+ * 依次尝试），都不可用时回落官方 subprocess.spawnTerminal PTY。自持输出缓冲 +
+ * SSE 广播，客户端始终用 xterm 渲染 ANSI 字节；后端差异只停在 TerminalHandle
+ * 适配层。
  *
  * 架构照 dsh-agents-cli（dshmarket 验证过的方案）：不经过 webTerminals
  * 客户端管线——那是给官方终端面板用的状态机，内嵌第三方 xterm 和它抢状态
@@ -38,7 +40,75 @@ export interface TerminalHandle {
   /** 进程退出后 resolve（带 exitCode）或 reject。 */
   done?: Promise<{ exitCode?: number } | void>
   running?: boolean
+  /** reload/控制器销毁时只断开外部后端控制流；PTY 不使用。 */
+  detach?(): void
+  /** 优雅关闭超时后的后端兜底（herdr/rex 会关闭仍存活的 pane/block）。 */
+  terminate?(): Promise<void>
+  /**
+   * 进程已退出后端容器仍残留时收尾用（rex 桥接没能自己关掉页签时的兜底）：关闭容器。
+   * 没有这个方法的句柄视为进程退出即容器消失。
+   */
+  release?(): Promise<void>
+  /**
+   * 登记远端几何监听：后端的实际行列不完全由本宿主决定时（rex 里 GUI
+   * 可能持有尺寸所有权），后端在推补丁前同步回调，宿主据此重整屏幕缓冲。
+   */
+  setListener?(listener: TerminalHandleListener): void
 }
+
+/** 后端 → 宿主的带外通知（在后续输出补丁之前同步调用）。 */
+export interface TerminalHandleListener {
+  geometry(cols: number, rows: number): void
+}
+
+/** 可选终端后端的启动参数；上层启动 argv 对 PTY/herdr 保持一致。 */
+export interface TerminalBackendLaunch {
+  id: string
+  displayName: string
+  argv: string[]
+  cwd: string
+  cols: number
+  rows: number
+  env: Record<string, string>
+  /** attach 可重连后端已有 pane/block；new/continue/resume/restart 必须新建。 */
+  reuse: boolean
+  /**
+   * 宿主屏幕缓冲是真终端仿真时为 true：后端可以喂「增量补丁」而不是每帧整屏；
+   * 缺省/false（没有 headless xterm，只是环形缓冲）时后端必须整屏重放。
+   */
+  incremental?: boolean
+}
+
+export interface TerminalBackendOpen {
+  handle: TerminalHandle
+  detail: string
+}
+
+export type TerminalBackendName = 'herdr' | 'rex'
+
+export interface TerminalBackend {
+  readonly name: TerminalBackendName
+  open(spec: TerminalBackendLaunch): Promise<TerminalBackendOpen>
+  /** 跨 reload 内存丢失后，只按稳定 DSH 身份查找并关闭自己的 pane/block；不得创建。 */
+  closeOwned?(id: string): Promise<boolean>
+  dispose?(): Promise<void>
+}
+
+/**
+ * 终端后端的来源：固定的一份（或按优先级排列的一组），或者一个每次打开终端时
+ * 现取的函数。传函数时，设置页改了「终端后端」不必重建控制器——下一个新开的
+ * 终端就按新选择走；函数分多次给出的实例控制器都会记下，dispose 时逐个释放。
+ */
+export type TerminalBackendSource = TerminalBackend | readonly TerminalBackend[] | (() => readonly TerminalBackend[])
+
+// 取值、类型与归一规则放在 shared/terminal-backend.ts（设置页下拉也用它）；这里转出，
+// 调用方与测试继续从本模块取。
+export {
+  DEFAULT_TERMINAL_BACKEND,
+  resolveTerminalBackendChoice,
+  TERMINAL_BACKEND_CHOICES,
+  type TerminalBackendChoice,
+} from '../shared/terminal-backend.ts'
 
 /** 尺寸/缓冲上限（照参考插件的钳制值）。 */
 export const LIMITS = {
@@ -74,6 +144,9 @@ export interface TerminalStatus {
   state: 'running' | 'exited'
   exitCode: number | null
   error: string
+  /** 实际承载终端的后端；回落原因/远端 pane 信息在 backendNote。 */
+  backend: 'pty' | TerminalBackendName
+  backendNote: string
 }
 
 /** 把尺寸钳到合法范围。 */
@@ -160,6 +233,8 @@ export function buildTerminalEnv(baseEnv: NodeJS.ProcessEnv): Record<string, str
 interface ScreenBuffer {
   write(data: string): Promise<void>
   serialize(): string
+  /** 远端实际行列变化时重整（headless 走 terminal.resize；环形回落无事可做）。 */
+  resize(cols: number, rows: number): void
   dispose(): void
 }
 
@@ -197,6 +272,14 @@ function loadHeadlessAddons(): { Terminal: new (options: object) => HeadlessTerm
 
 const headlessAddons = loadHeadlessAddons()
 
+/**
+ * 宿主屏幕缓冲是不是真终端仿真（headless xterm）。环形回落只能原样回放字节，
+ * 后端给它的输出必须是自包含的整屏重放，不能是增量补丁。
+ */
+export function screenBufferIsTerminal(): boolean {
+  return headlessAddons !== null
+}
+
 export function createScreenBuffer(cols: number, rows: number, scrollback: number = LIMITS.scrollback): ScreenBuffer {
   if (headlessAddons !== null) {
     const screen = new headlessAddons.Terminal({ cols, rows, scrollback, allowProposedApi: true })
@@ -209,23 +292,35 @@ export function createScreenBuffer(cols: number, rows: number, scrollback: numbe
       serialize() {
         return serializer.serialize()
       },
+      resize(cols: number, rows: number) {
+        screen.resize(cols, rows)
+      },
       dispose() {
         screen.dispose()
       },
     }
   }
-  let buffer = ''
+  // 环形回落按「记录」保存：一次 write 就是一条记录，超限时整条丢最旧的，
+  // 绝不把最新一条切开——整屏重放补丁必须自包含，切掉开头就再也回放不出屏幕。
+  const records: string[] = []
+  let total = 0
   const maxChars = 256 * 1024
   return {
     async write(data: string) {
-      buffer += data
-      if (buffer.length > maxChars) buffer = buffer.slice(buffer.length - maxChars)
+      if (data === '') return
+      records.push(data)
+      total += data.length
+      while (records.length > 1 && total > maxChars) total -= records.shift()!.length
     },
     serialize() {
-      return buffer
+      return records.join('')
+    },
+    resize() {
+      // 字节环形缓冲没有行列概念。
     },
     dispose() {
-      buffer = ''
+      records.length = 0
+      total = 0
     },
   }
 }
@@ -251,6 +346,8 @@ export class ManagedTerminal {
   ) {
     this.status = status
     this.screen = createScreenBuffer(status.cols, status.rows)
+    // 实际几何由对面决定的后端（rex）会在每个补丁前同步回调；必须先于 consume 挂上。
+    this.handle.setListener?.({ geometry: (cols, rows) => { this.observeGeometry(cols, rows) } })
     void this.consume()
   }
 
@@ -355,10 +452,36 @@ export class ManagedTerminal {
       if (this.exited || this.closing !== null || this.status.state !== 'running') return
       if (this.status.cols === dims.cols && this.status.rows === dims.rows) return
       await this.handle.resize(dims.cols, dims.rows)
+      if (this.handle.setListener !== undefined) return
       this.status.cols = dims.cols
       this.status.rows = dims.rows
       this.broadcastState()
     })
+  }
+
+  /**
+   * 远端实际行列变化：先重整屏幕缓冲并通知订阅者，随后的补丁才按新几何落地。
+   * 只对登记了几何监听的后端生效（rex 里 GUI 可能持有尺寸所有权，请求值不一定
+   * 被采纳）；pty/herdr 的尺寸以本宿主的请求值为准，不走这里。
+   */
+  observeGeometry(cols: number, rows: number): void {
+    if (this.handle.setListener === undefined) return
+    const dims = clampDimensions(cols, rows)
+    void this.enqueue(async () => {
+      if (this.exited || this.status.state !== 'running') return
+      if (this.status.cols === dims.cols && this.status.rows === dims.rows) return
+      this.screen.resize(dims.cols, dims.rows)
+      this.status.cols = dims.cols
+      this.status.rows = dims.rows
+      this.sequence += 1
+      this.broadcastFrame({ type: 'geometry', sequence: this.sequence, cols: dims.cols, rows: dims.rows })
+    }).catch(() => {})
+  }
+
+  /** 插件卸载时只摘下宿主视图；外部后端随后断开控制流，但不杀 Agent 进程。 */
+  detach(): void {
+    this.followers.clear()
+    this.closing = Promise.resolve()
   }
 
   async close(): Promise<void> {
@@ -370,13 +493,20 @@ export class ManagedTerminal {
       } catch {
         // 已退出则忽略。
       }
+      let finished = false
       try {
         await Promise.race([
-          this.handle.done?.catch(() => {}) ?? Promise.resolve(),
+          (this.handle.done?.catch(() => {}) ?? Promise.resolve()).then(() => { finished = true }),
           new Promise((resolve) => setTimeout(resolve, LIMITS.disposeGraceMs)),
         ])
       } catch {
         // 超时不阻塞关闭。
+      }
+      if (!finished && this.handle.terminate !== undefined) {
+        await this.handle.terminate().catch(() => {})
+      } else if (finished) {
+        // 进程已退出但后端容器还留着（rex 桥接没关成页签）：顺手关掉，别留空壳。
+        await this.handle.release?.().catch(() => {})
       }
       this.screen.dispose()
       this.status.state = 'exited'
@@ -431,11 +561,46 @@ export class CliTerminalController {
   private readonly terminals = new Map<string, ManagedTerminal>()
   private readonly pending = new Map<string, Promise<ManagedTerminal>>()
   private disposed = false
+  /** 本次要尝试的外部后端（rex → herdr）；来源可以是现取的函数，见 TerminalBackendSource。 */
+  private readonly backendSource: () => readonly TerminalBackend[]
+  /** 用过的全部后端实例（函数来源可能分多次给出不同实例），dispose 时逐个释放。 */
+  private readonly seenBackends = new Set<TerminalBackend>()
+  /** 跨 reload 找回旧终端时要问的后端；缺省只问现取清单。 */
+  private readonly ownerSource: () => readonly TerminalBackend[]
 
   constructor(
     private readonly subprocess: SubprocessFace,
     private readonly defaultCwd: () => string,
-  ) {}
+    backend?: TerminalBackendSource,
+    private readonly diagnostic: (message: string) => void = () => {},
+    owners?: () => readonly TerminalBackend[],
+  ) {
+    this.ownerSource = owners ?? (() => [])
+    const source: TerminalBackendSource = backend ?? ([]) as readonly TerminalBackend[]
+    if (typeof source === 'function') {
+      this.backendSource = source
+    } else {
+      const fixed = Array.isArray(source) ? [...source] : [source]
+      this.backendSource = () => fixed
+    }
+  }
+
+  /** 现取本次的后端清单，并记下实例以便 dispose 时释放。 */
+  private candidates(): readonly TerminalBackend[] {
+    const list = this.backendSource()
+    for (const candidate of list) this.seenBackends.add(candidate)
+    return list
+  }
+
+  /**
+   * 可能还持有本插件终端的后端：现取清单 ∪ owners 给的全部种类。设置页切过终端后端后，
+   * 旧终端可能留在已不再选用的那种后端里，关闭时仍然要问到它。
+   */
+  private owners(): readonly TerminalBackend[] {
+    const list = [...new Set([...this.candidates(), ...this.ownerSource()])]
+    for (const candidate of list) this.seenBackends.add(candidate)
+    return list
+  }
 
   /** 同一 id 的 open/restart/close 串行执行，不阻塞其他 agent。 */
   private schedule(id: string, operation: () => Promise<ManagedTerminal>): Promise<ManagedTerminal> {
@@ -465,7 +630,6 @@ export class CliTerminalController {
     }
     if (existing !== undefined) await this.close(options.id)
 
-    if (typeof this.subprocess.spawnTerminal !== 'function') throw new Error('当前 DSH 宿主未提供 subprocess.spawnTerminal 终端服务')
     const dims = clampDimensions(options.cols, options.rows)
     const cwd = typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : this.defaultCwd()
     const shellPath = await resolveUserShell(this.subprocess)
@@ -473,17 +637,68 @@ export class CliTerminalController {
     // 命令直接由 shell 的 -c 启动：初始化完成才执行，CLI 退出后 shell 一并退出。
     // 不再「先起 shell 再敲命令」——那条路有敲早被吞的竞态（CLI 退出后点新会话
     // 只见 shell 不见 CLI 的根因）。
+    if (this.disposed) throw new Error('终端控制器已关闭')
     const launch = buildAgentShellLaunch(shellPath, launchLine)
-    const handle = await this.subprocess.spawnTerminal({
-      argv: launch.argv,
-      cwd,
-      cols: dims.cols,
-      rows: dims.rows,
-      terminalType: 'xterm-256color',
-      env: buildTerminalEnv(process.env),
-      shellActivity: true,
-      graceMs: LIMITS.disposeGraceMs,
-    })
+    const env = buildTerminalEnv(process.env)
+    let handle: TerminalHandle | undefined
+    let backend: TerminalStatus['backend'] = 'pty'
+    let backendNote = ''
+    const failures: string[] = []
+    for (const candidate of this.candidates()) {
+      try {
+        const opened = await candidate.open({
+          id: options.id,
+          displayName: options.displayName,
+          argv: launch.argv,
+          cwd,
+          cols: dims.cols,
+          rows: dims.rows,
+          env,
+          reuse: !wantsFresh,
+          incremental: screenBufferIsTerminal(),
+        })
+        if (this.disposed) {
+          // reload 时已存在的 Agent pane/block 必须保留，仅释放迟到的控制流。
+          opened.handle.detach?.()
+          throw new Error('终端控制器已关闭')
+        }
+        handle = opened.handle
+        backend = candidate.name
+        backendNote = opened.detail
+        break
+      } catch (error) {
+        if (this.disposed) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        failures.push(candidate.name + ' 不可用：' + message)
+        this.diagnostic(candidate.name + ' 后端不可用：' + message)
+      }
+    }
+    if (handle === undefined && failures.length > 0) {
+      backendNote = failures.join('；') + '，已回落内置 PTY'
+    }
+    if (handle === undefined) {
+      // 宿主 PTY 能力只有回落时才需要：rex / herdr 后端不依赖它。
+      if (typeof this.subprocess.spawnTerminal !== 'function') throw new Error('当前 DSH 宿主未提供 subprocess.spawnTerminal 终端服务')
+      handle = await this.subprocess.spawnTerminal({
+        argv: launch.argv,
+        cwd,
+        cols: dims.cols,
+        rows: dims.rows,
+        terminalType: 'xterm-256color',
+        env,
+        shellActivity: true,
+        graceMs: LIMITS.disposeGraceMs,
+      })
+      if (this.disposed) {
+        // PTY 没有外部持久会话语义，迟到的句柄必须立即回收。
+        await handle.terminate?.().catch(() => {})
+        throw new Error('终端控制器已关闭')
+      }
+    }
+    if (this.disposed) {
+      handle.detach?.()
+      throw new Error('终端控制器已关闭')
+    }
     const status: TerminalStatus = {
       id: options.id,
       agentId: options.agentId,
@@ -496,6 +711,8 @@ export class CliTerminalController {
       state: 'running',
       exitCode: null,
       error: '',
+      backend,
+      backendNote,
     }
     const managed = new ManagedTerminal(
       options.id,
@@ -509,7 +726,14 @@ export class CliTerminalController {
 
   async close(id: string): Promise<boolean> {
     const existing = this.terminals.get(id)
-    if (existing === undefined) return false
+    if (existing === undefined) {
+      // reload 后内存注册表为空，但外部后端的 pane/block 可能仍在；
+      // 只按 DSH 身份找回并关闭自己的那一个，绝不碰用户手工开的。
+      for (const candidate of this.owners()) {
+        if (await candidate.closeOwned?.(id)) return true
+      }
+      return false
+    }
     this.terminals.delete(id)
     await existing.close()
     return true
@@ -517,8 +741,20 @@ export class CliTerminalController {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    const ids = [...new Set([...this.terminals.keys(), ...this.pending.keys()])]
-    await Promise.allSettled(ids.map(async (id) => { await this.close(id) }))
+    // pending open 由各自的 late-dispose 检查收尾；这里绝不能 closeOwned，
+    // 否则 reload 会把尚未 attach 的持久 Agent pane 当成显式关闭目标。
+    const ids = [...this.terminals.keys()]
+    await Promise.allSettled(ids.map(async (id) => {
+      const terminal = this.terminals.get(id)
+      if (terminal !== undefined && terminal.status.backend !== 'pty') {
+        // 外部后端（herdr/rex）的价值之一就是终端可脱离宿主存活；显式 close 仍走正常终止路径。
+        this.terminals.delete(id)
+        terminal.detach()
+        return
+      }
+      await this.close(id)
+    }))
+    await Promise.allSettled([...this.seenBackends].map(async (candidate) => { await candidate.dispose?.() }))
   }
 
   listStatus(): Record<string, TerminalStatus> {

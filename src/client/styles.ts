@@ -320,6 +320,7 @@ const CSS = `
 }
 .znac-form input[type='text'],
 .znac-form input[type='number'],
+.znac-form select.znac-select,
 .znac-form textarea.znac-textarea {
   box-sizing: border-box;
   width: 100%;
@@ -499,6 +500,7 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
 .znac-view-external[data-state='failed'] { color: var(--dsw-alias-state-error-primary); }
 .znac-view-external:disabled { cursor: default; opacity: 0.6; }
 .znac-view-term {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -508,6 +510,23 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
 }
+.znac-view-backend {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 6;
+  pointer-events: none;
+  padding: 0 5px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 16px;
+  opacity: 0.8;
+}
+.znac-view-backend[data-backend='herdr'],
+.znac-view-backend[data-backend='rex'] { color: var(--dsw-alias-state-success-primary); }
 .znac-agent-term {
   flex: 1;
   min-height: 0;
@@ -524,16 +543,6 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
   height: 100%;
   overflow: hidden;
 }
-.znac-view-term-note {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-top: 0.5px solid var(--dsw-alias-border-l1);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-}
 .znac-view-restart {
   margin-left: auto;
   border: 0.5px solid var(--dsw-alias-border-l4);
@@ -546,6 +555,17 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
   cursor: pointer;
 }
 .znac-view-restart:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.znac-view-exited {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+}
+.znac-view-exited p { color: var(--dsw-alias-state-error-primary); }
+.znac-view-exited .znac-view-restart { margin-left: 0; padding: 6px 18px; }
 
 /* 方案C 会话区：控件条（新会话/继续最近/历史▾）+ 终端。 */
 .znac-view-sesarea {
@@ -611,6 +631,7 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
 .znac-view-sbtn:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .znac-view-sbtn[data-kind='primary'] { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
 .znac-view-sbtn:disabled { cursor: default; opacity: 0.6; }
+.znac-view-sbtn[data-active='true'] { border-color: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-state-business-primary); }
 .znac-view-histwrap { position: relative; }
 .znac-view-hist {
   position: absolute;
@@ -807,6 +828,53 @@ html:has([data-znacp-cli-view]) [data-side='right'] {
 .znac-view-agentitem:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .znac-view-agentitem[data-active='true'] { background: var(--dsw-alias-state-business-primary); color: var(--dsw-alias-label-primary); }
 .znac-view-agentname { flex: 1; }
+
+/* 链接悬停提示：建在 xterm 元素内并带 xterm-hover（内核约定：鼠标事件不会穿透去点别的链接）。 */
+.znac-agent-term .znac-term-tip {
+  position: absolute;
+  z-index: 6;
+  display: none;
+  max-width: 48ch;
+  padding: 2px 6px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: text;
+}
+/* 终端右键菜单（原生菜单被 agent-stream 拦掉）。 */
+.znac-term-menu {
+  position: absolute;
+  z-index: 60;
+  min-width: 132px;
+  padding: 4px;
+  background: var(--dsw-alias-bg-layer-2);
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  user-select: text;
+}
+.znac-term-menu-item {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.znac-term-menu-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.znac-term-menu-item:disabled { cursor: default; opacity: 0.5; }
 
 /* ---- 工作区看板（main 面板） ---- */
 .znb-root { display: flex; flex-direction: column; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }

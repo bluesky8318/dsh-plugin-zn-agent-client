@@ -326,6 +326,8 @@ export function serializeStatuses(statuses: Record<string, TerminalStatus>): Rec
       state: status.state,
       exitCode: status.exitCode,
       error: status.error,
+      backend: status.backend,
+      backendNote: status.backendNote,
     }
   }
   return result

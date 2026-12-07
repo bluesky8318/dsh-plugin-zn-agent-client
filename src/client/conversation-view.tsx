@@ -9,16 +9,19 @@
  * @module dsh-plugin-zn-agent-client/client/conversation-view
  */
 
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsRuntime, PropsLocale, InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConfigFormController, ConfigSnapshot } from './config-form.ts'
-import { acquireSession, fetchStates, listSessions, GUARD, type AgentTerminalSession, type CliSessionEntry } from './agent-stream.ts'
+import { acquireSession, fetchStates, listSessions, GUARD, type AgentTerminalSession, type CliSessionEntry, type TermNotice } from './agent-stream.ts'
 import { readAgents } from './shell-overlay.tsx'
 import type { AgentEntry } from './shell-overlay.tsx'
 import type { TemplateFace } from './shell-overlay.tsx'
 import { getExternalOpener } from './remote-external.ts'
 import { compositeTerminalId } from './agent-stream.ts'
+
+/** 终端徽标文案：PTY = 插件自己的子进程；herdr / rex = 复用本机终端管理器里的 pane / block。 */
+const BACKEND_LABELS: Record<'pty' | 'herdr' | 'rex', string> = { pty: 'PTY', herdr: 'herdr', rex: 'rex' }
 
 /** 读页面明暗方案（只用于在切换时触发主题重读）。 */
 function useColorScheme(): 'dark' | 'light' {
@@ -153,6 +156,12 @@ function formatTime(value: string): string {
   useEffect(() => {
     setSession(acquireSession(agentId, sessionId))
   }, [agentId, sessionId])
+
+  // 智能选择：开着时，即使程序接管了鼠标，拖拽也用于选中文字（实现见 agent-stream.ts）。
+  const [smartSelection, setSmartSelection] = useState(true)
+  useEffect(() => {
+    session?.setSmartSelection(smartSelection)
+  }, [session, smartSelection])
 
   // 轮询 /state：绿点=有实例运行，红点=无实例（含退出）。切 agent 不停轮询，
   // 让下拉列表里的其它 agent 状态保持新鲜（视图卸载才停）。sessionKey 随
@@ -304,6 +313,15 @@ function formatTime(value: string): string {
     window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => { setToast('') }, 2200)
   }
+  // 终端的一次性提示（已复制 / 复制失败 / 链接被拦…）走同一个 toast。
+  const showNotice = (notice: TermNotice): void => {
+    const key = notice === 'copied' ? 'term.copied'
+      : notice === 'copyFailed' ? 'term.copyFailed'
+      : notice === 'pasteFailed' ? 'term.pasteFailed'
+      : notice === 'linkBlocked' ? 'term.linkBlocked'
+      : 'term.linkOpenFailed'
+    showToast(t(key))
+  }
 
   return (
     <div className="znac-view-sesarea">
@@ -394,6 +412,17 @@ function formatTime(value: string): string {
         <span className="znac-view-sesid">{curId ?? '—'}{statusText !== '' ? ` · ${statusText}` : ''}</span>
         {cwd !== '' && <span className="znac-view-sescwd">{t('view.workspace')}: {cwd}</span>}
         <span className="znac-view-spacer" />
+        <button
+          type="button"
+          className="znac-view-sbtn"
+          data-active={smartSelection ? 'true' : 'false'}
+          aria-pressed={smartSelection}
+          disabled={session === null}
+          title={t('term.selectModeHint')}
+          onClick={() => { setSmartSelection(!smartSelection) }}
+        >
+          {t('term.selectMode')}
+        </button>
         {externalOpener !== undefined && (
           <button
             type="button"
@@ -423,6 +452,8 @@ function formatTime(value: string): string {
         exitedLabel={t('view.exited')}
         errorLabel={t('view.error')}
         restartLabel={t('view.restart')}
+        t={t}
+        onNotice={showNotice}
       />
       {toast !== '' && <div className="znac-view-toast" role="status">{toast}</div>}
       {handoff !== null && (
@@ -554,7 +585,7 @@ function AgentDropdown(props: {
 }
 
 /** 内嵌终端：DOM 挂载 + 状态订阅；会话对象由 SessionArea 持有并传入。 */
-function EmbeddedTerminal(props: {
+export function EmbeddedTerminal(props: {
   session: AgentTerminalSession | null
   /** 实例在跑或人显式点过启动动作时才为 true——false 时只渲染空态，不连 /open。 */
   active: boolean
@@ -564,25 +595,92 @@ function EmbeddedTerminal(props: {
   exitedLabel: string
   errorLabel: string
   restartLabel: string
+  /** 文案查表（右键菜单用）。 */
+  t: (key: string) => string
+  /** 终端的一次性提示（已复制 / 被拦截…）。 */
+  onNotice: (notice: TermNotice) => void
 }): React.ReactElement {
-  const { session, active, idleHint, displayName, launchingLabel, exitedLabel, errorLabel, restartLabel } = props
+  const { session, active, idleHint, displayName, launchingLabel, exitedLabel, errorLabel, restartLabel, t, onNotice } = props
   const scheme = useColorScheme()
+  // 右键菜单：clientX/Y 是点击位置，left/top 是相对定位父节点的落点（见下方 useLayoutEffect）。
+  const [menu, setMenu] = useState<{ clientX: number; clientY: number; left: number; top: number; canCopy: boolean } | null>(null)
+  const termRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  // onNotice 每轮渲染都是新函数：用 ref 存，注册的回调就只跟 session 走（否则菜单一开就被 cleanup 关掉）。
+  const noticeRef = useRef(onNotice)
+  noticeRef.current = onNotice
 
   const state = useSyncExternalStore(
     useMemo(() => (callback: () => void) => session?.subscribe(callback) ?? (() => {}), [session]),
     useMemo(() => () => session?.getSnapshot(), [session]),
   )
+  const exited = state?.phase === 'exited'
+  const exitError = state?.error ?? ''
 
   // DOM 挂载 + 主题同步（暗/亮切换时重读 token 颜色）。
   const hostRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
-    if (!active) return
+    // 退出时卸载旧画面并 detach，避免红色 exited 状态下仍显示一份可误操作的陈旧 CLI。
+    if (!active || exited) return
     const node = hostRef.current
     if (session === null || node === null) return
     session.attach(node)
     session.syncTheme(node)
     return () => { session.detach() }
-  }, [session, scheme, active])
+  }, [session, scheme, active, exited])
+
+  // 终端 → 视图：一次性提示 + 右键菜单。
+  useEffect(() => {
+    if (session === null) return
+    session.setNoticeHandler((notice) => { noticeRef.current(notice) })
+    session.setContextMenuHandler((clientX, clientY) => {
+      setMenu({ clientX, clientY, left: clientX, top: clientY, canCopy: session.hasSelection() })
+    })
+    return () => {
+      session.setNoticeHandler(undefined)
+      session.setContextMenuHandler(undefined)
+      setMenu(null)
+    }
+  }, [session])
+
+  // 菜单落在点到的位置，并夹在终端面板内（面板 overflow:hidden，会裁掉越界部分）。
+  useLayoutEffect(() => {
+    if (menu === null) return
+    const node = menuRef.current
+    const pane = termRef.current
+    if (node === null || pane === null) return
+    const paneRect = pane.getBoundingClientRect()
+    const parent = node.offsetParent instanceof Element ? node.offsetParent : pane
+    const parentRect = parent.getBoundingClientRect()
+    const clientX = Math.max(paneRect.left + 4, Math.min(menu.clientX, paneRect.right - node.offsetWidth - 4))
+    const clientY = Math.max(paneRect.top + 4, Math.min(menu.clientY, paneRect.bottom - node.offsetHeight - 4))
+    const left = clientX - parentRect.left
+    const top = clientY - parentRect.top
+    if (left !== menu.left || top !== menu.top) setMenu({ ...menu, left, top })
+  }, [menu])
+
+  useEffect(() => {
+    if (exited) setMenu(null)
+  }, [exited])
+
+  // 点菜单外或按 Esc 关闭。
+  useEffect(() => {
+    if (menu === null) return
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (target instanceof Node && menuRef.current?.contains(target) === true) return
+      setMenu(null)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMenu(null)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menu])
 
   // 连接中也要渲染终端容器：attach 才会创建 xterm（惰性），若整个容器被
   // 占位文案替代，snapshot 会因终端不存在而被丢弃——phase 永远停在
@@ -595,10 +693,30 @@ function EmbeddedTerminal(props: {
       </div>
     )
   }
+  if (exited && session !== null) {
+    return (
+      <div className="znac-view-idle znac-view-exited" role="status" data-phase="exited">
+        <p>{exitError !== '' ? `${errorLabel}: ${exitError}` : exitedLabel}</p>
+        <button type="button" className="znac-view-restart" onClick={() => { void session.restart() }}>
+          {restartLabel}
+        </button>
+      </div>
+    )
+  }
   if (session === null) return <p className="znac-view-empty">{launchingLabel}</p>
 
   return (
-    <div className="znac-view-term" data-phase={state?.phase ?? 'connecting'}>
+    <div ref={termRef} className="znac-view-term" data-phase={state?.phase ?? 'connecting'}>
+      {state?.info?.backend !== undefined && (
+        <span
+          className="znac-view-backend"
+          data-backend={state.info.backend}
+          title={state.info.backendNote}
+          aria-label={'Terminal backend: ' + state.info.backend}
+        >
+          {BACKEND_LABELS[state.info.backend] ?? state.info.backend}
+        </span>
+      )}
       <div ref={hostRef} className="znac-agent-term" aria-label={displayName} />
       {(state === undefined || state.phase === 'connecting') && (
         <div className="znac-view-switching" role="status">
@@ -606,11 +724,39 @@ function EmbeddedTerminal(props: {
           <span>{launchingLabel}</span>
         </div>
       )}
-      {state?.phase === 'exited' && (
-        <div className="znac-view-term-note" role="status">
-          <span>{state.error !== '' ? `${errorLabel}: ${state.error}` : exitedLabel}</span>
-          <button type="button" className="znac-view-restart" onClick={() => { void session.restart() }}>
-            {restartLabel}
+      {menu !== null && (
+        <div
+          ref={menuRef}
+          className="znac-term-menu"
+          role="menu"
+          aria-label={t('term.menu')}
+          style={{ left: menu.left, top: menu.top }}
+          onContextMenu={(event) => { event.preventDefault() }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="znac-term-menu-item"
+            disabled={!menu.canCopy}
+            onClick={() => { setMenu(null); void session.copySelection() }}
+          >
+            {t('term.copy')}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="znac-term-menu-item"
+            onClick={() => { setMenu(null); session.selectAll() }}
+          >
+            {t('term.selectAll')}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="znac-term-menu-item"
+            onClick={() => { setMenu(null); void session.pasteClipboard() }}
+          >
+            {t('term.paste')}
           </button>
         </div>
       )}

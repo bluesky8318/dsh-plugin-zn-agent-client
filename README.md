@@ -47,6 +47,52 @@ Say it in any DSH session — the agent runs the install for you:
 
 The agent uses the `plugin_manager` tool (`install_bundle`, then `set_plugin` to enable) and will ask for your approval before installing.
 
+### Optional prerequisites: terminal backends (Rex, herdr)
+
+The CLI Agent view can hand its terminals to a terminal multiplexer that is already on your machine, so the plugin only provides the interaction layer: by default it **tries Rex first, then herdr**, and falls back to the built-in PTY when neither is available. Neither is a hard dependency — **install them separately following their official instructions; the plugin neither bundles nor installs them**. The badge in the terminal's upper-right corner shows `rex`, `herdr` or `PTY`; hover it for session details or the fallback reason.
+
+**Choosing a backend:** open **Settings → Plugins → dsh-plugin-zn-agent-client → CLI Agent view → Terminal backend**, pick **Auto / Rex / herdr / built-in PTY**, and save. The choice applies to terminals opened after saving; terminals that are already open keep their current backend. No DSH restart is needed.
+
+#### Rex
+
+1. Install Rex from [the Rex website](https://www.superlogical.com/rex) and keep the Rex app open (Agent terminals run inside the Rex server).
+2. Verify that the CLI works:
+
+```sh
+rex version
+```
+
+The integration is validated against **rex 1.0.1 (api revision 31)** on macOS. The Rex CLI is usually not on `PATH`; the plugin tries the host's login-shell environment, then `PATH`, then the default install location `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`. Set `ZN_AGENT_REX_BIN` to override it. The plugin **never starts the Rex server itself**: when the server is not running it simply moves on to the next backend (herdr / built-in PTY) and never opens a window.
+
+DSH matches its canonical workspace path (`realpath`) against the working directory of each Rex session's root terminal. When no session matches it creates one in that directory and keeps the session's own root terminal; each Agent is a separate window in that session labelled `DSH · Agent · short-hash`. Agents in the same directory therefore share one session with one window each, without taking over each other. When an Agent exits, its final screen and exit code are brought back to DSH first (which shows **Session ended** with a **Restart** button) and the window in Rex then closes by itself. Closing the terminal or restarting the Agent removes only the window carrying the DSH label — never other windows in the session and never the Rex server. The plugin does **not** embed the Rex UI: the terminal you see in the Rex window and the DSH terminal are the same terminal.
+
+Each DSH terminal is backed by one long-running `rex do` (Lua) bridge process. The bridge turns the screen snapshots exported by Rex into incremental patches for xterm; input and resizing go through the Rex API, so the plugin implements no terminal low-level plumbing of its own. On a plugin reload or DSH exit the bridge process ends by itself and the Agent keeps running in Rex; reopening the same session finds the original window by its DSH label and brings back its history. The terminal size follows the fitted size of the DSH terminal container; when the window is resized inside Rex (dragging, splitting), the DSH view follows the actual size in Rex.
+
+#### herdr
+
+For the herdr backend, install [herdr](https://herdr.dev) following its official instructions, then verify:
+
+```sh
+herdr --version
+```
+
+The integration is validated against **herdr 0.9.5 (protocol 22)** on macOS. If the executable is missing, the server cannot start, or the control stream fails to open, that terminal falls back to the built-in PTY.
+
+By default the plugin probes for and reuses a running herdr **default** server for every new terminal. If none is running, it starts a headless server and leaves it running across plugin reloads and DSH exit. DSH matches its canonical workspace path (`realpath`) against the launch cwd of panes in herdr workspaces. For a missing workspace it keeps an ordinary shell tab and adds a separate `DSH · Agent · short-hash` tab; for an existing workspace it adds only the Agent tab. Agents in the same directory therefore share a workspace without taking over each other's panes, and the retained shell keeps a newly created workspace alive after every Agent exits.
+
+`attach` reconnects only the pane previously created for that DSH session; new / continue / resume / restart create a fresh tab. Closing an Agent closes only its own pane, never the default server or unrelated tabs. Even immediately after a plugin reload, when the host no longer has the terminal in memory, the stable DSH label lets close find and remove only that Agent's own pane. The plugin does **not** embed the herdr UI: the workspace/tab visible in herdr and the DSH terminal share the same backend. herdr owns the PTY and pane lifecycle, while DSH keeps xterm rendering, keyboard input, resize, scrollback and SSE transport. When an Agent exits, DSH removes the stale terminal screen and shows **Session ended** with a **Restart** button instead of leaving an apparently interactive old CLI on screen. If you manually exit the ordinary shell that retains the workspace, herdr can still remove the empty workspace according to its own rules.
+
+You can also choose a backend with an environment variable (it only applies while the setting is Auto; an explicit choice on the settings page wins). Environment variables must be set before launching DSH; restart DSH after changing them:
+
+| Variable | Purpose |
+|---|---|
+| `ZN_AGENT_TERMINAL_BACKEND` | `auto` (default): rex → herdr → built-in PTY; `rex` or `herdr`: use only that backend and fall back straight to the built-in PTY when it is unavailable; `pty`: disable the external backends and always use the built-in PTY |
+| `ZN_AGENT_REX_BIN` | Override the rex executable |
+| `ZN_AGENT_HERDR_BIN` | Override the herdr executable, e.g. `/opt/homebrew/bin/herdr` |
+| `ZN_AGENT_HERDR_SESSION` | Override the herdr session name; empty by default, meaning reuse `default` (set this only for isolation or testing) |
+
+A bare `rex` or `herdr` command is resolved through the host's login-shell environment when possible, so a GUI-launched DSH can find installed commands even when its own PATH is minimal. Neither external backend supports Windows yet; both fall back to PTY there.
+
 ## Configure
 
 Open **Settings → Plugins → dsh-plugin-zn-agent-client** (the launcher's ⚙ button deep-links straight to this page) and add agents, or patch `cordis.patch.yml`:
@@ -71,6 +117,7 @@ Open **Settings → Plugins → dsh-plugin-zn-agent-client** (the launcher's ⚙
         defaultAgent: qoder
         autoAllowPermissions: true   # auto-approve ACP permission requests
         logEvents: false             # verbose session-update logging
+        terminalBackend: auto        # what hosts CLI Agent terminals: auto / rex / herdr / pty
 ```
 
 Per agent: `id`, `displayName`, `command`, `args` (ACP mode), optional `cliArgs` (TUI mode), `env` (JSON object), optional `apiKey` (`secretId` + `envVarName`, injected into the agent process env). The working directory is not configured per agent — it always follows the current DSH workspace.
@@ -83,7 +130,7 @@ The settings page has three collapsible sections, initially closed:
 
 - **ACP + CLI configuration** — agent definitions, default agent, permission approval, and event logging.
 - **Workspace project configuration** — directs you to the board's per-workspace configuration tab; `AGENTS.md` is not a global plugin setting.
-- **CLI Agent view** — Handoff mode, handoff instructions, and LLM gateway settings. Built-in defaults are displayed in the fields.
+- **CLI Agent view** — Terminal backend dropdown (Auto / Rex / herdr / built-in PTY), Handoff mode, handoff instructions, and LLM gateway settings. Built-in defaults are displayed in the fields.
 
 ### Handoff LLM settings and credentials
 
@@ -112,9 +159,9 @@ Never put real API keys in README examples, `cordis.patch.yml`, tracked `env` co
 
 ### CLI Agent view
 
-Open the view tab in the conversation area and pick an agent from the dropdown (live status dot: green = running). Sessions you started stay alive when you switch agents; `＋新会话` starts fresh; the history popover restores a past session in its own worktree. The terminal is a real PTY: full TUI interaction, resize-aware, WebGL-rendered. The external-terminal button opens the same agent in Terminal/iTerm2/Ghostty.
+Open the view tab in the conversation area and pick an agent from the dropdown (live status dot: green = running). Sessions you started stay alive when you switch agents; `＋新会话` starts fresh; the history popover restores a past session in its own worktree. By default the terminal runs in a Rex window when available (or a herdr pane), and otherwise in a real PTY; to pin one of them, pick it under **CLI Agent view → Terminal backend** in the settings page. All three provide full TUI interaction, resize-aware WebGL rendering, clickable OSC 8 links, and native selection/copy behavior. The external-terminal button opens the same agent in Terminal/iTerm2/Ghostty.
 
-**Per-session isolation.** Terminal instances are keyed `DSH session × agent`: session A and session B each drive their own CLI, and switching back to A restores A's live terminal (the PTY stays alive host-side).
+**Per-session isolation.** Terminal instances are keyed `DSH session × agent`: session A and session B each drive their own CLI, and switching back to A restores A's live terminal (the Rex window, herdr pane or PTY stays alive host-side).
 
 ### Workspace board
 
@@ -138,7 +185,7 @@ The preview stays open when focus moves, when the backdrop is clicked, or when E
 
 ## Architecture
 
-- **Host** (`src/index.ts`, `src/acp/`): ACP client manager (spawn + NDJSON + handshake + sessions), permission/terminal managers, session index, `/znacp` command, tools, subagent provider, PTY controller + SSE routes under `/api/zn-agent-client/*`, TypertRemote service.
+- **Host** (`src/index.ts`, `src/acp/`): ACP client manager (spawn + NDJSON + handshake + sessions), permission/terminal managers, session index, `/znacp` command, tools, subagent provider, Rex/herdr/PTY terminal controller + SSE routes under `/api/zn-agent-client/*`, TypertRemote service.
 - **Client** (`src/client/`): settings form on the bundle page, agent launcher popup, CLI Agent conversation view (agent stream + embedded xterm + session UI), external-terminal bridge.
 
 ## Development
@@ -152,7 +199,25 @@ pnpm smoke            # smoke over built lib
 pnpm test             # typecheck + unit + build + smoke
 ```
 
-E2E against real binaries lives in `test/e2e-qoder.mjs` (ACP) and `test/e2e-plan-c.mjs` (PTY routes).
+E2E against real binaries lives in `test/e2e-qoder.mjs` (ACP) and `test/e2e-plan-c.mjs` (PTY routes). The opt-in herdr lifecycle test uses an isolated config under `/tmp`, a unique herdr session, and cleans up its panes and server:
+
+```sh
+ZN_HERDR_LIVE=1 ZN_HERDR_BIN="$(command -v herdr)" pnpm vitest run tests/herdr-live.spec.ts
+```
+
+The opt-in Rex lifecycle test starts its own isolated rex server on a temporary socket (shut down afterwards) and never touches the Rex sessions you are using:
+
+```sh
+ZN_REX_LIVE=1 ZN_REX_BIN="$(command -v rex)" pnpm vitest run tests/rex-live.spec.ts
+```
+
+An end-to-end run of the built bundle (`lib/index.js`, the code the host actually loads) against a real Rex lives in `test/rex-bundle.mjs`. It also only talks to an isolated rex server on a temporary socket and drives open / stream / input / close the way the browser client does, which proves the embedded bridge script survives bundling unchanged:
+
+```sh
+pnpm build && ZN_REX_LIVE=1 ZN_REX_BIN="$(command -v rex)" node test/rex-bundle.mjs
+```
+
+`ZN_REX_REAL_SERVER=1 pnpm vitest run tests/rex-real-server.spec.ts` runs a controlled check against the Rex server you are **actually using**: it creates one temporary session (`rex new`), opens a DSH window in it, types, resizes, exits and reclaims the window, deletes that temporary session afterwards, and asserts the window structure of every other session is unchanged.
 
 Design notes: [docs/DESIGN.md](docs/DESIGN.md).
 

@@ -19,7 +19,15 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AcpClientManager, type PromptOutcome } from './acp/client-manager.ts'
 import { SessionIndex } from './acp/session-index.ts'
 import { createZnAgentClientRemote } from './acp/remote-service.ts'
-import { CliTerminalController, type SubprocessFace } from './acp/cli-terminal.ts'
+import {
+  CliTerminalController,
+  DEFAULT_TERMINAL_BACKEND,
+  resolveTerminalBackendChoice,
+  type SubprocessFace,
+  type TerminalBackend,
+} from './acp/cli-terminal.ts'
+import { HerdrTerminalBackend } from './acp/herdr-terminal.ts'
+import { RexTerminalBackend } from './acp/rex-terminal.ts'
 import { createCliTerminalRoutes, type WebServerFace, type RouteRequest, type RouteResponse } from './acp/cli-routes.ts'
 import { createWorkspaceRoutes } from './acp/workspace-routes.ts'
 import {
@@ -48,6 +56,11 @@ export interface Config {
   autoAllowPermissions: Volatile<boolean>
   /** 输出诊断日志（进程生命周期、stderr 摘要等）。 */
   logEvents: Volatile<boolean>
+  /**
+   * CLI Agent 终端后端：auto / rex / herdr / pty。每次打开终端时现读，所以设置页改完
+   * 不必重启；非 auto 时优先于环境变量 ZN_AGENT_TERMINAL_BACKEND。
+   */
+  terminalBackend: Volatile<string>
   /** Handoff DSH 默认用本地 LLM 网关压缩对话（失败自动回落提取式）。 */
   handoffLlm: Volatile<boolean>
   /** Handoff 交接文档的「接手说明」段落（缺省 = 内置缺省文案，设置页可见可改）。 */
@@ -91,6 +104,9 @@ export const Config: Schema<any> = Schema.object({
   defaultAgent: Schema.string().default('').volatile(),
   autoAllowPermissions: Schema.boolean().default(false).volatile(),
   logEvents: Schema.boolean().default(false).volatile(),
+  // 取值不在 schema 里硬校验：手改坏的一个值不该让整个插件配置判非法，
+  // 由 resolveTerminalBackendChoice 归一（未知值记日志后按 auto）。
+  terminalBackend: Schema.string().default(DEFAULT_TERMINAL_BACKEND).volatile(),
   handoffLlm: Schema.boolean().default(false).volatile(),
   // 缺省直接给内置真实值：设置页打开就能看到默认配置，而不是隐形回落。
   handoffTail: Schema.string().default(DEFAULT_HANDOFF_TAIL).volatile(),
@@ -193,7 +209,46 @@ export function apply(ctx: Context, config: Config): void {
     log('CLI 终端宿主不可用：缺少 subprocess/webServer 服务')
   } else {
     const defaultCwd = (): string => cwdFace?.defaultDirectory ?? process.cwd()
-    const controller = new CliTerminalController(cliSubprocess, defaultCwd)
+    // 终端后端：auto = 依次尝试 rex → herdr（都复用本机已运行的那个 server，按 cwd 对应
+    // session/workspace），都不可用回落内置 PTY；没装的那一个探测失败即跳过，不要求
+    // 用户先装任何东西。pty = 全关；rex / herdr = 只用指定的这一个（不可用时直接回落 PTY）。
+    // 用哪个由 resolveTerminalBackendChoice 决定：设置页「终端后端」显式选择 >
+    // ZN_AGENT_TERMINAL_BACKEND > auto。它在每次打开终端时现读，所以设置页改完不用
+    // 重启 DSH，下一个新开的终端就按新选择走（已打开的终端不变）。
+    const resolveHostExecutable = typeof cliSubprocess.resolveExecutable === 'function'
+      ? (candidate: string) => cliSubprocess.resolveExecutable!(candidate)
+      : undefined
+    const makeRexBackend = (): RexTerminalBackend => new RexTerminalBackend({
+      executable: process.env.ZN_AGENT_REX_BIN ?? 'rex',
+      ...(resolveHostExecutable !== undefined ? { resolveExecutable: resolveHostExecutable } : {}),
+      diagnostic: log,
+    })
+    const makeHerdrBackend = (): HerdrTerminalBackend => new HerdrTerminalBackend({
+      executable: process.env.ZN_AGENT_HERDR_BIN ?? 'herdr',
+      // 命名会话变量仅用于隔离测试/高级调试；默认复用用户的 default server。
+      session: process.env.ZN_AGENT_HERDR_SESSION ?? '',
+      ...(resolveHostExecutable !== undefined ? { resolveExecutable: resolveHostExecutable } : {}),
+      diagnostic: log,
+    })
+    // 后端实例按需创建、本生命周期内每个只建一次；用过的都由控制器在 dispose 时释放。
+    // config.terminalBackend 用可选链：老配置对象/测试假配置可能没有这一项。
+    const BOTH_BACKENDS = ['rex', 'herdr'] as const
+    const instances: Partial<Record<'rex' | 'herdr', TerminalBackend>> = {}
+    const getBackend = (backendName: 'rex' | 'herdr'): TerminalBackend => {
+      instances[backendName] ??= backendName === 'rex' ? makeRexBackend() : makeHerdrBackend()
+      return instances[backendName] as TerminalBackend
+    }
+    const backendSource = (): readonly TerminalBackend[] => {
+      const choice = resolveTerminalBackendChoice(
+        config.terminalBackend?.get(),
+        process.env.ZN_AGENT_TERMINAL_BACKEND,
+        log,
+      )
+      return choice === 'auto' ? BOTH_BACKENDS.map(getBackend) : choice === 'rex' || choice === 'herdr' ? [getBackend(choice)] : []
+    }
+    // 找回旧终端（reload 后关闭/重开）与当前选择无关：切换过后端，旧终端仍要能按标签关掉。
+    const ownerSource = (): readonly TerminalBackend[] => BOTH_BACKENDS.map(getBackend)
+    const controller = new CliTerminalController(cliSubprocess, defaultCwd, backendSource, log, ownerSource)
     /** 注册路由的统一入口：effect 回调返回注销函数，插件停用/重载时由 cordis 调用，
      *  避免旧路由残留（旧闭包上下文已死，会报 cannot get required service ... in inactive context）。 */
     const registerRoute = (route: { path: string; method: string; handler: (req: RouteRequest, res: RouteResponse) => Promise<void> }): void => {

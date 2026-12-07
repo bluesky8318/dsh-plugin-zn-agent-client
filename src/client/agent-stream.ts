@@ -12,8 +12,9 @@
  */
 
 import { FitAddon, type ITerminalDimensions } from '@xterm/addon-fit'
-import { Terminal } from '@xterm/xterm'
+import { Terminal, type IDisposable } from '@xterm/xterm'
 import { WebglAddon } from '@xterm/addon-webgl'
+import { WebUrlLinkProvider, openWebUrl } from './term-links.ts'
 
 /** 与宿主 cli-routes.ts 一致的路由与防误触头。 */
 const OPEN_URL = '/api/zn-agent-client/open'
@@ -23,6 +24,78 @@ const STATE_URL = '/api/zn-agent-client/state'
 const SESSIONS_URL = '/api/zn-agent-client/sessions'
 /** 插件路由防误触头（视图内其他 fetch 也复用）。 */
 export const GUARD = { 'x-zn-agent-client': '1', 'content-type': 'application/json' } as const
+
+/** 终端发给视图的一次性提示（复制/粘贴/打开链接的结果），视图把它变成 toast。 */
+export type TermNotice = 'copied' | 'copyFailed' | 'pasteFailed' | 'linkBlocked' | 'linkOpenFailed'
+
+/** 一次被智能选择接管的按下（等松手时判断是「拖选」还是「点击」）。 */
+interface PendingClick {
+  x: number
+  y: number
+  target: Element
+  source: MouseEvent
+  moved: boolean
+  /** 按下时指针是否落在链接上（是则松手时不再补发点击，否则链接会被激活两次）。 */
+  onLink: boolean
+}
+
+/**
+ * 克隆一个鼠标事件。xterm 不看 isTrusted，合成事件与真实事件同等处理，
+ * 所以可以「改掉修饰键再重放」来骗过内核的强制选择判定。
+ * @param type 事件类型。
+ * @param source 原事件。
+ * @param overrides 要改写的字段。
+ * @returns 新的事件对象。
+ */
+function cloneMouseEvent(type: string, source: MouseEvent, overrides: Partial<MouseEventInit>): MouseEvent {
+  return new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: source.view,
+    detail: source.detail,
+    button: source.button,
+    buttons: source.buttons,
+    clientX: source.clientX,
+    clientY: source.clientY,
+    screenX: source.screenX,
+    screenY: source.screenY,
+    ctrlKey: source.ctrlKey,
+    metaKey: source.metaKey,
+    altKey: source.altKey,
+    shiftKey: source.shiftKey,
+    ...overrides,
+  })
+}
+
+/**
+ * 写系统剪贴板：优先异步 API，被拒时退回 execCommand（webview 里更稳）。
+ * @param text 要写入的文字。
+ * @returns 是否写入成功。
+ */
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 继续走 execCommand 兜底
+  }
+  try {
+    const holder = document.createElement('textarea')
+    holder.value = text
+    holder.setAttribute('aria-hidden', 'true')
+    holder.style.cssText = 'position:fixed;left:-9999em;top:0;width:0;height:0;opacity:0'
+    document.body.appendChild(holder)
+    holder.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(holder)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 /** 历史会话条目（宿主 cli-sessions.ts 的 CliSessionEntry 同构）。 */
 export interface CliSessionEntry {
@@ -63,13 +136,28 @@ interface TermInfo {
   state: 'running' | 'exited'
   exitCode: number | null
   error: string
+  backend: 'pty' | 'herdr' | 'rex'
+  backendNote: string
 }
 
 /** SSE 帧的联合。 */
-type StreamFrame =
+export type StreamFrame =
   | { type: 'snapshot'; sequence: number; screen: string; info: TermInfo; writable: boolean; environment: TermEnvironment }
   | { type: 'output'; sequence: number; data: string }
+  /** 外部终端管理器（rex）那边块的实际尺寸变了：宿主镜像已按它对齐，本地要跟着走。 */
+  | { type: 'geometry'; sequence: number; cols: number; rows: number }
   | { type: 'state'; info: TermInfo; writable: boolean }
+
+/**
+ * geometry 帧 → 本地终端应采用的尺寸；不是 geometry 帧或尺寸非法时返回 null（保持现状）。
+ * 导出只为单测：这段决策不依赖 DOM。
+ */
+export function geometryTarget(frame: StreamFrame, current: { cols: number; rows: number }): { cols: number; rows: number } | null {
+  if (frame.type !== 'geometry') return null
+  const cols = clampDimension(frame.cols, LOCAL_LIMITS.maxCols, current.cols)
+  const rows = clampDimension(frame.rows, LOCAL_LIMITS.maxRows, current.rows)
+  return cols === current.cols && rows === current.rows ? null : { cols, rows }
+}
 
 /** React 订阅用的外部状态。 */
 export interface SessionState {
@@ -152,6 +240,15 @@ export class AgentTerminalSession {
   private fitScheduled = false
   private observer: ResizeObserver | undefined
   private lastDimensions: ITerminalDimensions | undefined
+  /** 智能选择：鼠标追踪型 TUI 里把拖拽变成选择文字（默认开）。 */
+  private smartSelection = true
+  private noticeHandler: ((notice: TermNotice) => void) | undefined
+  private contextMenuHandler: ((x: number, y: number) => void) | undefined
+  private linkProvider: IDisposable | undefined
+  private tip: HTMLElement | undefined
+  /** 指针当前是否悬停在链接上（由链接层的 hover/leave 回调维护）。 */
+  private linkHovered = false
+  private pendingClick: PendingClick | undefined
 
   constructor(agentId: string, terminalId: string, sessionKey = '') {
     this.agentId = agentId
@@ -175,6 +272,14 @@ export class AgentTerminalSession {
       minimumContrastRatio: 4.5,
       cursorBlink: true,
       scrollback: LOCAL_LIMITS.scrollback,
+      // macOS 上默认只有 Option+拖拽能强制选择；打开后智能选择重放的事件才生效。
+      macOptionClickForcesSelection: true,
+      // OSC 8 超链接：不设时内核走 confirm() 弹窗，在 webview 里多半被吞掉。
+      linkHandler: {
+        activate: (_event, text) => { this.openLink(text) },
+        hover: (event, text) => { this.showLinkTip(event, text) },
+        leave: () => { this.hideLinkTip() },
+      },
     })
     const fit = new FitAddon()
     terminal.loadAddon(fit)
@@ -184,6 +289,13 @@ export class AgentTerminalSession {
     this.fit = fit
     this.attachWebgl()
     terminal.onData((data) => { this.send(data) })
+    // 纯文本 URL（http://…）也要能点：官方 addon 装不上，这里用内联的等价实现。
+    this.linkProvider = terminal.registerLinkProvider(new WebUrlLinkProvider(terminal, {
+      activate: (text) => { this.openLink(text) },
+      hover: (event, text) => { this.showLinkTip(event, text) },
+      leave: () => { this.hideLinkTip() },
+    }))
+    terminal.attachCustomKeyEventHandler((event) => this.handleKey(event))
     if (typeof ResizeObserver !== 'undefined') {
       this.observer = new ResizeObserver(() => this.scheduleFit())
     }
@@ -216,6 +328,8 @@ export class AgentTerminalSession {
     }
     host.appendChild(this.element)
     this.container = host
+    host.addEventListener('mousedown', this.onMouseDownCapture, true)
+    host.addEventListener('contextmenu', this.onContextMenuCapture, true)
     this.observer?.observe(host)
     // 关键：connect 之前先同步 fit 一次。PTY 按 /open 带的尺寸 spawn；若先
     // connect（此时 xterm 还是 80×24 构造默认值），TUI 按默认行数绘制，之后
@@ -240,7 +354,12 @@ export class AgentTerminalSession {
 
   /** 摘下并停进停车场（进程与屏幕保留）。 */
   detach(): void {
-    if (this.host !== null) this.observer?.unobserve(this.host)
+    if (this.host !== null) {
+      this.observer?.unobserve(this.host)
+      this.host.removeEventListener('mousedown', this.onMouseDownCapture, true)
+      this.host.removeEventListener('contextmenu', this.onContextMenuCapture, true)
+    }
+    this.clearPendingClick()
     this.host = null
     this.container = null
     if (parkingNode !== null && this.element !== null) parkingNode.appendChild(this.element)
@@ -431,6 +550,8 @@ export class AgentTerminalSession {
       this.scheduleFit()
     } else if (frame.type === 'output') {
       terminal.write(frame.data)
+    } else if (frame.type === 'geometry') {
+      this.applyGeometry(frame, terminal)
     } else {
       this.writable = frame.writable
       this.publish({
@@ -439,6 +560,22 @@ export class AgentTerminalSession {
         info: frame.info,
         error: frame.info.error,
       })
+    }
+  }
+
+  /**
+   * 外部终端管理器（rex）报告了块的最新尺寸：本地镜像按它来，不回推 fit。
+   * 用户在 Rex 窗口里拖大小时，DSH 不能立刻把尺寸抢回去；把它记成「服务端当前
+   * 尺寸」，等容器真的变了，拟合循环发现不一致才重新接管。
+   */
+  private applyGeometry(frame: Extract<StreamFrame, { type: 'geometry' }>, terminal: Terminal): void {
+    const target = geometryTarget(frame, { cols: terminal.cols, rows: terminal.rows })
+    if (target === null) return
+    terminal.resize(target.cols, target.rows)
+    this.lastDimensions = target
+    const info = this.snapshotState.info
+    if (info !== undefined && (info.cols !== target.cols || info.rows !== target.rows)) {
+      this.publish({ info: { ...info, cols: target.cols, rows: target.rows } })
     }
   }
 
@@ -494,6 +631,231 @@ export class AgentTerminalSession {
     })
   }
 
+  /* ---------------- 链接 / 复制 / 选择 ---------------- */
+
+  /**
+   * 开关智能选择：开着时，即使程序接管了鼠标，拖拽也用于选中文字。
+   * @param enabled 是否开启。
+   */
+  setSmartSelection(enabled: boolean): void {
+    this.smartSelection = enabled
+    if (!enabled) this.clearPendingClick()
+  }
+
+  /**
+   * 视图用它把一次性提示（已复制 / 被拦截…）变成 toast。
+   * @param handler 提示回调；传 undefined 取消。
+   */
+  setNoticeHandler(handler: ((notice: TermNotice) => void) | undefined): void {
+    this.noticeHandler = handler
+  }
+
+  /**
+   * 视图用它渲染自己的右键菜单（原生菜单会被拦掉）。
+   * @param handler 回调（视口坐标）；传 undefined 取消。
+   */
+  setContextMenuHandler(handler: ((x: number, y: number) => void) | undefined): void {
+    this.contextMenuHandler = handler
+  }
+
+  /** 当前是否有选区。 */
+  hasSelection(): boolean {
+    return this.terminal?.hasSelection() ?? false
+  }
+
+  /** 全选屏幕与回滚缓冲。 */
+  selectAll(): void {
+    this.terminal?.selectAll()
+    this.terminal?.focus()
+  }
+
+  /**
+   * 把当前选区写进系统剪贴板。
+   * @returns 有选区且写入成功时为 true。
+   */
+  async copySelection(): Promise<boolean> {
+    const text = this.terminal?.getSelection() ?? ''
+    if (text === '') return false
+    const ok = await writeClipboard(text)
+    this.notify(ok ? 'copied' : 'copyFailed')
+    this.terminal?.focus()
+    return ok
+  }
+
+  /**
+   * 读系统剪贴板并粘进终端（需要浏览器授权）。
+   * @returns 读取并粘贴成功时为 true。
+   */
+  async pasteClipboard(): Promise<boolean> {
+    const terminal = this.terminal
+    if (terminal === undefined) return false
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text !== '') terminal.paste(text)
+      terminal.focus()
+      return true
+    } catch {
+      this.notify('pasteFailed')
+      terminal.focus()
+      return false
+    }
+  }
+
+  private notify(notice: TermNotice): void {
+    this.noticeHandler?.(notice)
+  }
+
+  private openLink(text: string): void {
+    const result = openWebUrl(text)
+    if (result === 'unsafe') this.notify('linkBlocked')
+    else if (result === 'blocked') this.notify('linkOpenFailed')
+  }
+
+  /**
+   * 自定义按键：有选区时接管复制、全选与粘贴，其余一律放行给内核。
+   * @param event 键盘事件。
+   * @returns 返回 false 表示内核不要处理这次按键。
+   */
+  private handleKey(event: KeyboardEvent): boolean {
+    if (event.type !== 'keydown') return true
+    if (event.altKey || !(event.ctrlKey || event.metaKey)) return true
+    const key = event.key.toLowerCase()
+    if (key === 'c' && (event.metaKey || event.shiftKey)) {
+      // 没有选区就放行：Ctrl+C 得继续当「中断」发给 TUI。
+      if (!this.hasSelection()) return true
+      event.preventDefault()
+      void this.copySelection()
+      return false
+    }
+    if (key === 'v' && event.ctrlKey && event.shiftKey) {
+      event.preventDefault()
+      void this.pasteClipboard()
+      return false
+    }
+    if (key === 'a' && event.metaKey) {
+      event.preventDefault()
+      this.selectAll()
+      return false
+    }
+    return true
+  }
+
+  private showLinkTip(event: MouseEvent, text: string): void {
+    this.linkHovered = true
+    const root = this.terminal?.element
+    if (root === undefined) return
+    let tip = this.tip
+    if (tip === undefined) {
+      // xterm-hover 是内核约定的浮层 class：带上它，鼠标事件不会穿透去激活别的链接。
+      tip = document.createElement('div')
+      tip.className = 'znac-term-tip xterm-hover'
+      tip.setAttribute('role', 'tooltip')
+      root.appendChild(tip)
+      this.tip = tip
+    }
+    tip.textContent = text
+    tip.style.display = 'block'
+    const rect = root.getBoundingClientRect()
+    const maxLeft = Math.max(0, root.clientWidth - tip.offsetWidth - 8)
+    const left = Math.max(0, Math.min(event.clientX - rect.left + 8, maxLeft))
+    const top = Math.max(0, event.clientY - rect.top - 28)
+    tip.style.left = `${String(left)}px`
+    tip.style.top = `${String(top)}px`
+  }
+
+  private hideLinkTip(): void {
+    this.linkHovered = false
+    if (this.tip !== undefined) this.tip.style.display = 'none'
+  }
+
+  /** xterm 的屏幕层（选区与鼠标上报都发生在它上面）。 */
+  private screenElement(): Element | null {
+    return this.element instanceof Element ? this.element.querySelector('.xterm-screen') : null
+  }
+
+  private clearPendingClick(): void {
+    document.removeEventListener('mousemove', this.onMouseMoveCapture, true)
+    document.removeEventListener('mouseup', this.onMouseUpCapture, true)
+    this.pendingClick = undefined
+  }
+
+  /**
+   * 鼠标追踪型 TUI（claude / codex / lazygit…）会吃掉拖选，xterm 只认
+   * macOS 的 Option 或其它平台的 Shift。这里在捕获阶段把左键按下拦下来，
+   * 再带着修饰键重放给 xterm，让它自己开始选择；没拖出选区时把点击补发给 TUI。
+   */
+  private readonly onMouseDownCapture = (event: MouseEvent): void => {
+    if (!this.smartSelection || !event.isTrusted || event.button !== 0) return
+    const terminal = this.terminal
+    const screen = this.screenElement()
+    if (terminal === undefined || screen === null) return
+    // 鼠标追踪没开：xterm 自己就能拖选，别插手（也避免误伤滚动条）。
+    if (terminal.modes.mouseTrackingMode === 'none') return
+    const target = event.target
+    if (!(target instanceof Element) || !screen.contains(target)) return
+    this.clearPendingClick()
+    this.pendingClick = { x: event.clientX, y: event.clientY, target, source: event, moved: false, onLink: this.linkHovered }
+    document.addEventListener('mousemove', this.onMouseMoveCapture, true)
+    document.addEventListener('mouseup', this.onMouseUpCapture, true)
+    event.stopPropagation()
+    target.dispatchEvent(cloneMouseEvent('mousedown', event, { altKey: true, shiftKey: true }))
+  }
+
+  private readonly onMouseMoveCapture = (event: MouseEvent): void => {
+    const pending = this.pendingClick
+    if (pending === undefined) return
+    if (Math.abs(event.clientX - pending.x) > 3 || Math.abs(event.clientY - pending.y) > 3) pending.moved = true
+  }
+
+  private readonly onMouseUpCapture = (event: MouseEvent): void => {
+    const pending = this.pendingClick
+    this.clearPendingClick()
+    if (pending === undefined || pending.moved) return
+    // 拖出了选区（或双击/三击选中词句）就是选字，不补发点击。
+    if (!event.isTrusted || this.terminal?.hasSelection() !== false) return
+    // 按在链接上：真实 mouseup 已经激活过一次链接（强制选择那次 mousedown 也到了
+    // Linkifier），再补发一遍点击会把它打开两次；TUI 少收这一次点击可以接受。
+    if (pending.onLink) return
+    window.setTimeout(() => {
+      if (this.disposed) return
+      pending.target.dispatchEvent(cloneMouseEvent('mousedown', pending.source, {}))
+      pending.target.dispatchEvent(cloneMouseEvent('mouseup', pending.source, { buttons: 0 }))
+    }, 0)
+  }
+
+  private readonly onContextMenuCapture = (event: MouseEvent): void => {
+    const root = this.element
+    const target = event.target
+    if (!(root instanceof Element) || !(target instanceof Element) || !root.contains(target)) return
+    if (target.closest('.znac-term-menu, .znac-term-tip') !== null) return
+    const x = event.clientX
+    const y = event.clientY
+    const handler = this.contextMenuHandler
+    // 不弹原生菜单；xterm 自己的冒泡处理（右键选词）照常走。
+    if (handler !== undefined) event.preventDefault()
+    window.setTimeout(() => {
+      if (this.disposed) return
+      this.releaseTextarea()
+      handler?.(x, y)
+    }, 0)
+  }
+
+  /**
+   * xterm 右键后把隐藏 textarea 挪到光标处并永远留在那里（20×20 的透明层会吞掉
+   * 之后的 mousedown），这里把它复位。
+   */
+  private releaseTextarea(): void {
+    const textarea = this.terminal?.textarea
+    if (textarea === undefined) return
+    textarea.style.width = ''
+    textarea.style.height = ''
+    textarea.style.left = ''
+    textarea.style.top = ''
+    textarea.style.zIndex = ''
+    textarea.value = ''
+    this.terminal?.focus()
+  }
+
   /** 主动请求重启进程（重新敲一遍启动命令）。 */
   async restart(): Promise<void> {
     if (this.disposed) return
@@ -508,6 +870,11 @@ export class AgentTerminalSession {
     if (this.sendTimer !== undefined) clearTimeout(this.sendTimer)
     this.controller?.abort()
     this.observer?.disconnect()
+    this.clearPendingClick()
+    this.linkProvider?.dispose()
+    this.linkProvider = undefined
+    this.tip?.remove()
+    this.tip = undefined
     this.detach()
     this.terminal?.dispose()
     this.terminal = undefined

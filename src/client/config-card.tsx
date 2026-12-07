@@ -19,6 +19,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { Context } from '@deepseek-ai/cordis'
 import React from 'react'
+import { readTerminalBackendChoice, TERMINAL_BACKEND_CHOICES } from '../shared/terminal-backend.ts'
 import { LOCALE_NAMESPACE, NAMESPACE } from './constants.ts'
 import type { ConfigFormController, ConfigFormFace, ConfigSnapshot, WriteOp } from './config-form.ts'
 
@@ -47,6 +48,8 @@ interface Draft {
   defaultAgent: string
   autoAllow: boolean
   logEvents: boolean
+  /** 终端后端下拉的当前项（TERMINAL_BACKEND_CHOICES 之一）。 */
+  terminalBackend: string
   handoffLlm: boolean
   handoffTail: string
   handoffLlmBaseUrl: string
@@ -127,6 +130,7 @@ function readDraft(value: Record<string, unknown>): Draft {
     defaultAgent: typeof value.defaultAgent === 'string' ? value.defaultAgent : '',
     autoAllow: value.autoAllowPermissions === true,
     logEvents: value.logEvents === true,
+    terminalBackend: readTerminalBackendChoice(value.terminalBackend),
     handoffLlm: value.handoffLlm === true,
     handoffTail: typeof value.handoffTail === 'string' ? value.handoffTail : '',
     handoffLlmBaseUrl: typeof value.handoffLlmBaseUrl === 'string' ? value.handoffLlmBaseUrl : '',
@@ -238,6 +242,17 @@ export function buildOps(
       } else {
         ops.push({ op: 'set', path: [field], value: next })
       }
+    }
+  }
+
+  // 终端后端：与已接受值相同不写；等于组装层值 → unset 回落组装层；其余写入新值
+  // （组装层不是 auto 时选回 auto 也要显式写入，才能盖过组装层）。
+  const terminalBackend = draft.terminalBackend
+  if (terminalBackend !== readTerminalBackendChoice(accepted.terminalBackend)) {
+    if (sameValue(terminalBackend, readTerminalBackendChoice(baseValues.terminalBackend))) {
+      ops.push({ op: 'unset', path: ['terminalBackend'] })
+    } else {
+      ops.push({ op: 'set', path: ['terminalBackend'], value: terminalBackend })
     }
   }
   return ops
@@ -494,8 +509,28 @@ function SettingsForm(
         <p className="znac-note">{t('card.secWorkspaceHint')}</p>
       </Sec>
 
-      {/* 分区三：CLI Agent 视图配置（Handoff DSH 摘要模板 + LLM 网关） */}
+      {/* 分区三：CLI Agent 视图配置（终端后端 + Handoff DSH 摘要模板 + LLM 网关） */}
       <Sec title={t('card.secView')}>
+      {/* 终端后端：新开的 CLI Agent 终端用哪个底层；宿主每次打开终端时现读，已打开的不变。 */}
+      <div className="znac-field">
+        <div className="znac-field-label">
+          <label htmlFor="znac-terminal-backend">{t('field.terminalBackend.label')}</label>
+          {isOverridden(snapshot.user, 'terminalBackend') && <em className="znac-badge">{t('card.overridden')}</em>}
+        </div>
+        <select
+          id="znac-terminal-backend"
+          className="znac-select"
+          value={draft.terminalBackend}
+          disabled={!editable}
+          aria-describedby="znac-terminal-backend-hint"
+          onChange={(event) => { setDraft({ ...draft, terminalBackend: event.currentTarget.value }) }}
+        >
+          {TERMINAL_BACKEND_CHOICES.map((option) => (
+            <option key={option} value={option}>{t(`field.terminalBackend.${option}`)}</option>
+          ))}
+        </select>
+        <span className="znac-field-hint" id="znac-terminal-backend-hint">{t('field.terminalBackend.hint')}</span>
+      </div>
       <div className="znac-field znac-field-inline">
         <input
           id="znac-handoff-llm"
@@ -622,6 +657,7 @@ function draftToComparable(draft: Draft): unknown {
     defaultAgent: draft.defaultAgent,
     autoAllow: draft.autoAllow,
     logEvents: draft.logEvents,
+    terminalBackend: draft.terminalBackend,
     handoffLlm: draft.handoffLlm,
     handoffTail: draft.handoffTail,
     handoffLlmBaseUrl: draft.handoffLlmBaseUrl,

@@ -23,6 +23,8 @@ export type ZnAgentClientLocaleKey =
   | 'field.defaultAgent.label' | 'field.defaultAgent.hint'
   | 'field.autoAllow.label' | 'field.autoAllow.hint'
   | 'field.logEvents.label' | 'field.logEvents.hint'
+  | 'field.terminalBackend.label' | 'field.terminalBackend.hint'
+  | 'field.terminalBackend.auto' | 'field.terminalBackend.rex' | 'field.terminalBackend.herdr' | 'field.terminalBackend.pty'
   | 'field.handoffLlm.label' | 'field.handoffLlm.hint'
   | 'field.handoffTail.label' | 'field.handoffTail.hint'
   | 'field.handoffLlmBaseUrl.label' | 'field.handoffLlmBaseUrl.hint'
@@ -52,6 +54,9 @@ export type ZnAgentClientLocaleKey =
   | 'view.idleHint' | 'view.sessionLabel' | 'view.currentSession' | 'view.workspace'
   | 'view.switchedTo' | 'view.newCreated'
   | 'view.externalOpen' | 'view.externalOpening' | 'view.externalOpened' | 'view.externalFailed'
+  // 终端：链接 / 复制 / 选择
+  | 'term.selectMode' | 'term.selectModeHint' | 'term.menu' | 'term.copy' | 'term.copied' | 'term.copyFailed'
+  | 'term.selectAll' | 'term.paste' | 'term.pasteFailed' | 'term.linkBlocked' | 'term.linkOpenFailed'
   // 工作区看板
   | 'board.title' | 'board.menuOpen' | 'board.searchHint'
   | 'board.tabChat' | 'board.tabCli' | 'board.tabConfig' | 'board.tabAnalysis'
@@ -107,6 +112,12 @@ export const en: Record<ZnAgentClientLocaleKey, string> = {
   'field.autoAllow.hint': 'Automatically approve the agent\u2019s tool-permission requests.',
   'field.logEvents.label': 'Diagnostic logging',
   'field.logEvents.hint': 'Log process lifecycle and stderr summaries to the host console.',
+  'field.terminalBackend.label': 'Terminal backend',
+  'field.terminalBackend.hint': 'Applies to CLI agent terminals opened after saving; terminals that are already open keep their current backend. Auto tries Rex, then herdr, then falls back to the built-in PTY.',
+  'field.terminalBackend.auto': 'Auto (Rex → herdr → built-in PTY)',
+  'field.terminalBackend.rex': 'Rex',
+  'field.terminalBackend.herdr': 'herdr',
+  'field.terminalBackend.pty': 'Built-in PTY (native)',
   'field.handoffLlm.label': 'Handoff uses local LLM',
   'field.handoffLlm.hint': 'Handoff DSH summarizes the session via the local LLM gateway before preview; falls back to the extractive template on failure.',
   'field.handoffTail.label': 'Handoff closing note',
@@ -228,6 +239,17 @@ export const en: Record<ZnAgentClientLocaleKey, string> = {
   'board.stDone': 'Completed',
   'board.stIdle': 'Idle',
   'board.openFailed': 'Failed to open the session',
+  'term.selectMode': 'Drag to select',
+  'term.selectModeHint': 'When on, dragging selects text even if the program captures the mouse. When off, hold ⌥ (macOS) or Shift while dragging.',
+  'term.menu': 'Terminal menu',
+  'term.copy': 'Copy',
+  'term.copied': 'Copied to clipboard',
+  'term.copyFailed': 'Copy failed',
+  'term.selectAll': 'Select all',
+  'term.paste': 'Paste',
+  'term.pasteFailed': 'The browser did not allow reading the clipboard — paste with ⌘V or Ctrl+Shift+V instead',
+  'term.linkBlocked': 'Only http and https links can be opened',
+  'term.linkOpenFailed': 'The browser blocked the new tab',
 }
 
 /** 中文文案。 */
@@ -263,6 +285,12 @@ export const zh: Record<ZnAgentClientLocaleKey, string> = {
   'field.autoAllow.hint': '自动批准 agent 的工具权限请求,不再逐条确认。',
   'field.logEvents.label': '诊断日志',
   'field.logEvents.hint': '把进程生命周期与 stderr 摘要输出到宿主控制台。',
+  'field.terminalBackend.label': '终端后端',
+  'field.terminalBackend.hint': '保存后对之后新开的 CLI Agent 终端生效,已打开的终端不变。自动:先试 Rex,再试 herdr,都不可用回落内置 PTY。',
+  'field.terminalBackend.auto': '自动（Rex → herdr → 内置 PTY）',
+  'field.terminalBackend.rex': 'Rex',
+  'field.terminalBackend.herdr': 'herdr',
+  'field.terminalBackend.pty': '内置 PTY（原生）',
   'field.handoffLlm.label': 'Handoff 用本地大模型摘要',
   'field.handoffLlm.hint': '开启后 Handoff DSH 先经本地 LLM 网关压缩对话再预览；失败自动回落提取式模板。',
   'field.handoffTail.label': '交接文档接手说明',
@@ -384,4 +412,15 @@ export const zh: Record<ZnAgentClientLocaleKey, string> = {
   'board.stDone': '已完成',
   'board.stIdle': '空闲',
   'board.openFailed': '打开会话失败',
+  'term.selectMode': '拖拽选择',
+  'term.selectModeHint': '开启后，即使程序接管了鼠标，拖拽也用于选中文字；关闭后请按住 ⌥（macOS）或 Shift 拖拽选择。',
+  'term.menu': '终端菜单',
+  'term.copy': '复制',
+  'term.copied': '已复制到剪贴板',
+  'term.copyFailed': '复制失败',
+  'term.selectAll': '全选',
+  'term.paste': '粘贴',
+  'term.pasteFailed': '浏览器不允许读取剪贴板，请改用 ⌘V 或 Ctrl+Shift+V',
+  'term.linkBlocked': '只允许打开 http/https 链接',
+  'term.linkOpenFailed': '浏览器拦截了新标签页',
 }
